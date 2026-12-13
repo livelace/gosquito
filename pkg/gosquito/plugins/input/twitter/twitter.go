@@ -60,7 +60,9 @@ func fetchTweets(p *Plugin, source string) (*[]twitter.Tweet, error) {
 	var err error
 
 	// context.
-	c := make(chan error, 0)
+	// Buffered channel prevents goroutine leak when the flow times out:
+	// the background worker can always deliver its result and exit.
+	c := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -73,11 +75,14 @@ func fetchTweets(p *Plugin, source string) (*[]twitter.Tweet, error) {
 
 	// background.
 	go func() {
-		temp, _, err = client.Timelines.UserTimeline(&twitter.UserTimelineParams{
+		// Local copies keep the write inside the goroutine: publishing them
+		// via the channel orders them before the reader observes success.
+		tempLocal, _, errLocal := client.Timelines.UserTimeline(&twitter.UserTimelineParams{
 			Count:      200,
 			ScreenName: source,
 			TweetMode:  "extended",
 		})
+		temp, err = tempLocal, errLocal
 
 		if err != nil {
 			c <- err
@@ -95,6 +100,9 @@ func fetchTweets(p *Plugin, source string) (*[]twitter.Tweet, error) {
 			return &temp, fmt.Errorf("error: %s, %s", source, err)
 		}
 	case <-time.After(time.Duration(p.OptionTimeout) * time.Second):
+		// Cancel the in-flight request so the background goroutine can finish
+		// and release the connection instead of hanging.
+		cancel()
 		return &temp, fmt.Errorf("timeout: %s", source)
 	}
 

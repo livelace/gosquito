@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/livelace/gosquito/pkg/gosquito/core"
 	log "github.com/livelace/logrus"
+	"io"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -59,13 +60,24 @@ func getRedirectFromServer(p *Plugin, url string) (string, bool) {
 		Timeout:       time.Duration(p.OptionTimeout) * time.Second,
 	}
 
-	req, _ := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return url, false
+	}
+
 	req.Header.Set("User-Agent", p.OptionUserAgent)
-	resp, _ := client.Do(req)
+	resp, err := client.Do(req)
 
-	if resp != nil {
+	// Redirect "error" is expected here: CheckRedirect stops the chain
+	// but still returns a non-nil response with the Location header.
+	// Both branches must read the Location header and close the body.
+	if err == nil || resp != nil {
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+
 		loc, err := resp.Location()
-
 		if err == nil && loc.String() != "" {
 			return loc.String(), true
 		}

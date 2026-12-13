@@ -37,7 +37,9 @@ var (
 
 func minioRemoveObject(p *Plugin, object string, timeout int) error {
 	// context.
-	c := make(chan error, 0)
+	// Buffered channel prevents goroutine leak when the flow times out:
+	// the background worker can always deliver its result and exit.
+	c := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -56,6 +58,7 @@ func minioRemoveObject(p *Plugin, object string, timeout int) error {
 			return fmt.Errorf(ERROR_REMOVE_FILE.Error(), object, err)
 		}
 	case <-time.After(time.Duration(timeout) * time.Second):
+		cancel()
 		return fmt.Errorf(ERROR_ACTION_TIMEOUT.Error(), "remove", object)
 	}
 
@@ -66,7 +69,9 @@ func minioGetObject(p *Plugin, object string, file string, timeout int) error {
 	var err error
 
 	// context.
-	c := make(chan error, 0)
+	// Buffered channel prevents goroutine leak when the flow times out:
+	// the background worker can always deliver its result and exit.
+	c := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -86,7 +91,8 @@ func minioGetObject(p *Plugin, object string, file string, timeout int) error {
 				fmt.Errorf(ERROR_GET_OBJECT.Error(), object, err))
 		}
 	case <-time.After(time.Duration(timeout) * time.Second):
-        err = fmt.Errorf(ERROR_ACTION_TIMEOUT.Error(), p.OptionAction, object)
+		cancel()
+		err = fmt.Errorf(ERROR_ACTION_TIMEOUT.Error(), p.OptionAction, object)
 		core.LogProcessPlugin(p.LogFields, err)
 	}
 
@@ -113,7 +119,9 @@ func minioPutObject(p *Plugin, file string, object string, timeout int) error {
 	var err error
 
 	// context.
-	c := make(chan error, 0)
+	// Buffered channel prevents goroutine leak when the flow times out:
+	// the background worker can always deliver its result and exit.
+	c := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -137,7 +145,8 @@ func minioPutObject(p *Plugin, file string, object string, timeout int) error {
 				fmt.Errorf(ERROR_PUT_OBJECT.Error(), object, err))
 		}
 	case <-time.After(time.Duration(timeout) * time.Second):
-        err = fmt.Errorf(ERROR_ACTION_TIMEOUT.Error(), p.OptionAction, object)
+		cancel()
+		err = fmt.Errorf(ERROR_ACTION_TIMEOUT.Error(), p.OptionAction, object)
 		core.LogProcessPlugin(p.LogFields, err)
 	}
 
