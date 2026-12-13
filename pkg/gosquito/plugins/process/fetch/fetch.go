@@ -23,7 +23,9 @@ var (
 
 func fetchData(url string, dst string, timeout int) error {
 	// context.
-	c := make(chan error, 0)
+	// Buffered channel prevents goroutine leak when the flow times out:
+	// the background worker can always deliver its result and exit.
+	c := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -44,6 +46,8 @@ func fetchData(url string, dst string, timeout int) error {
 			return fmt.Errorf("error: %s, %s", url, err)
 		}
 	case <-time.After(time.Duration(timeout) * time.Second):
+		// Release getter resources tied to the context as soon as possible.
+		cancel()
 		return fmt.Errorf("timeout: %s", url)
 	}
 

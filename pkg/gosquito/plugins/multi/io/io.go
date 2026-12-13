@@ -106,9 +106,6 @@ func readFile(p *Plugin, input []string) ([]string, error) {
 }
 
 func writeFile(p *Plugin, input []string, output []string) error {
-	var of *os.File
-	var err error
-
 	for _, o := range output {
 		if o == "" {
 			core.LogProcessPlugin(p.LogFields,
@@ -116,35 +113,37 @@ func writeFile(p *Plugin, input []string, output []string) error {
 			continue
 		}
 
-		if p.OptionFileOutAppend {
-			of, err = os.OpenFile(o, os.O_CREATE|os.O_WRONLY|os.O_APPEND, os.ModePerm)
-		} else {
-			of, err = os.OpenFile(o, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.ModePerm)
-		}
-		defer of.Close()
-
-		if err != nil {
-			core.LogProcessPlugin(p.LogFields,
-				fmt.Errorf(INFO_WRITE_TO_FILE, o, err))
+		// Write a single output file in its own scope: the file is closed
+		// per iteration instead of being deferred until the function exits.
+		if err := writeSingleFile(p, input, o); err != nil {
 			return err
 		}
+	}
 
-		for _, i := range input {
-			if p.OptionFileOutMode == "split" {
-				for _, line := range strings.Split(i, p.OptionFileOutSplit) {
-					if b, err := of.WriteString(wrapFileOut(p, line)); err == nil {
-						core.LogProcessPlugin(p.LogFields,
-							fmt.Sprintf(INFO_WRITE_TO_FILE, o, b))
-					} else {
-						core.LogProcessPlugin(p.LogFields,
-							fmt.Errorf(INFO_WRITE_TO_FILE, o, err))
-						return err
-					}
-				}
-			}
+	return nil
+}
 
-			if p.OptionFileOutMode == "text" {
-				if b, err := of.WriteString(wrapFileOut(p, i)); err == nil {
+func writeSingleFile(p *Plugin, input []string, o string) error {
+	var of *os.File
+	var err error
+
+	if p.OptionFileOutAppend {
+		of, err = os.OpenFile(o, os.O_CREATE|os.O_WRONLY|os.O_APPEND, os.ModePerm)
+	} else {
+		of, err = os.OpenFile(o, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.ModePerm)
+	}
+
+	if err != nil {
+		core.LogProcessPlugin(p.LogFields,
+			fmt.Errorf(INFO_WRITE_TO_FILE, o, err))
+		return err
+	}
+	defer of.Close()
+
+	for _, i := range input {
+		if p.OptionFileOutMode == "split" {
+			for _, line := range strings.Split(i, p.OptionFileOutSplit) {
+				if b, err := of.WriteString(wrapFileOut(p, line)); err == nil {
 					core.LogProcessPlugin(p.LogFields,
 						fmt.Sprintf(INFO_WRITE_TO_FILE, o, b))
 				} else {
@@ -152,6 +151,17 @@ func writeFile(p *Plugin, input []string, output []string) error {
 						fmt.Errorf(INFO_WRITE_TO_FILE, o, err))
 					return err
 				}
+			}
+		}
+
+		if p.OptionFileOutMode == "text" {
+			if b, err := of.WriteString(wrapFileOut(p, i)); err == nil {
+				core.LogProcessPlugin(p.LogFields,
+					fmt.Sprintf(INFO_WRITE_TO_FILE, o, b))
+			} else {
+				core.LogProcessPlugin(p.LogFields,
+					fmt.Errorf(INFO_WRITE_TO_FILE, o, err))
+				return err
 			}
 		}
 	}

@@ -34,7 +34,9 @@ func fetchFeed(p *Plugin, url string) (*gofeed.Feed, error) {
 	temp := &gofeed.Feed{}
 
 	// context.
-	c := make(chan error, 0)
+	// Buffered channel prevents goroutine leak when the flow times out:
+	// the background worker can always deliver its result and exit.
+	c := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -109,6 +111,9 @@ func fetchFeed(p *Plugin, url string) (*gofeed.Feed, error) {
 			return temp, fmt.Errorf("error: %s, %s", url, err)
 		}
 	case <-time.After(time.Duration(p.OptionTimeout) * time.Second):
+		// Cancel the in-flight request so the background goroutine can finish
+		// (close the body and release the connection) instead of hanging.
+		cancel()
 		return temp, fmt.Errorf("timeout: %s", url)
 	}
 
