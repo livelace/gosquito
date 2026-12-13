@@ -1,6 +1,6 @@
 module github.com/livelace/gosquito
 
-go 1.22.4
+go 1.23
 
 require (
 	code.cloudfoundry.org/bytefmt v0.0.0-20211005130812-5bb3c17173e5
@@ -17,7 +17,6 @@ require (
 	github.com/hbollon/go-edlib v1.6.0
 	github.com/itchyny/gojq v0.12.5
 	github.com/linkedin/goavro/v2 v2.9.8
-	github.com/livelace/go-tdlib v0.0.0-20240626082130-47c215de5abd
 	github.com/livelace/logrus v1.6.1
 	github.com/mattermost/mattermost/server/public v0.1.5-0.20240614164130-958a40353713
 	github.com/mattn/go-sqlite3 v2.0.3+incompatible
@@ -168,4 +167,5 @@ require (
 	github.com/hashicorp/vault/api v1.5.0
 	github.com/hashicorp/vault/api/auth/approle v0.1.1
 	github.com/qiniu/iconv v1.2.0
+	github.com/zelenin/go-tdlib v0.0.0-20260509025013-0dd3ea652682
 )
