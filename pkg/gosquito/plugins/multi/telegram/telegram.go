@@ -1,15 +1,16 @@
 package telegramMulti
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
-	"github.com/livelace/go-tdlib/client"
 	"github.com/livelace/gosquito/pkg/gosquito/core"
 	log "github.com/livelace/logrus"
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/zelenin/go-tdlib/client"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -196,7 +197,62 @@ type clientAuthorizer struct {
 	Password        chan string
 }
 
-func authorizePlugin(p *Plugin, clientAuthorizer *clientAuthorizer) {
+func newClientAuthorizer() *clientAuthorizer {
+	return &clientAuthorizer{
+		TdlibParameters: make(chan *client.SetTdlibParametersRequest, 1),
+		PhoneNumber:     make(chan string),
+		Code:            make(chan string),
+		State:           make(chan client.AuthorizationState),
+		Password:        make(chan string),
+	}
+}
+
+// Handle implements client.AuthorizationStateHandler.
+// It forwards every state to the State channel and answers
+// interactive requests (phone, code, password) from the UI goroutine.
+func (a *clientAuthorizer) Handle(c *client.Client, state client.AuthorizationState) error {
+	a.State <- state
+
+	switch state.AuthorizationStateConstructor() {
+	case client.ConstructorAuthorizationStateWaitTdlibParameters:
+		_, err := c.SetTdlibParameters(context.Background(), <-a.TdlibParameters)
+		return err
+
+	case client.ConstructorAuthorizationStateWaitPhoneNumber:
+		_, err := c.SetAuthenticationPhoneNumber(context.Background(), &client.SetAuthenticationPhoneNumberRequest{
+			PhoneNumber: <-a.PhoneNumber,
+			Settings: &client.PhoneNumberAuthenticationSettings{
+				AllowFlashCall:       false,
+				IsCurrentPhoneNumber: false,
+				AllowSmsRetrieverApi: false,
+			},
+		})
+		return err
+
+	case client.ConstructorAuthorizationStateWaitCode:
+		_, err := c.CheckAuthenticationCode(context.Background(), &client.CheckAuthenticationCodeRequest{
+			Code: <-a.Code,
+		})
+		return err
+
+	case client.ConstructorAuthorizationStateWaitPassword:
+		_, err := c.CheckAuthenticationPassword(context.Background(), &client.CheckAuthenticationPasswordRequest{
+			Password: <-a.Password,
+		})
+		return err
+
+	default:
+		return nil
+	}
+}
+
+func (a *clientAuthorizer) Close() {
+	close(a.State)
+}
+
+// readUserInput asks the console user for credentials
+// when TDLib requests them during interactive authorization.
+func readUserInput(p *Plugin, clientAuthorizer *clientAuthorizer) {
 	showMessage := func(m string) {
 		log.WithFields(log.Fields{
 			"flow":    p.Flow.FlowName,
@@ -208,37 +264,35 @@ func authorizePlugin(p *Plugin, clientAuthorizer *clientAuthorizer) {
 	}
 
 	for {
-		select {
-		case state, ok := <-clientAuthorizer.State:
-			if !ok {
-				return
-			}
+		state, ok := <-clientAuthorizer.State
+		if !ok {
+			return
+		}
 
-			switch state.AuthorizationStateType() {
-			case client.TypeAuthorizationStateWaitPhoneNumber:
-				var phone string
-				showMessage("type your phone number")
-				_, _ = fmt.Scan(&phone)
+		switch state.AuthorizationStateConstructor() {
+		case client.ConstructorAuthorizationStateWaitPhoneNumber:
+			var phone string
+			showMessage("type your phone number")
+			_, _ = fmt.Scan(&phone)
 
-				clientAuthorizer.PhoneNumber <- phone
+			clientAuthorizer.PhoneNumber <- phone
 
-			case client.TypeAuthorizationStateWaitCode:
-				var code string
-				showMessage("type sent code")
-				_, _ = fmt.Scan(&code)
+		case client.ConstructorAuthorizationStateWaitCode:
+			var code string
+			showMessage("type sent code")
+			_, _ = fmt.Scan(&code)
 
-				clientAuthorizer.Code <- code
+			clientAuthorizer.Code <- code
 
-			case client.TypeAuthorizationStateWaitPassword:
-				var password string
-				showMessage("type your password")
-				_, _ = fmt.Scan(&password)
+		case client.ConstructorAuthorizationStateWaitPassword:
+			var password string
+			showMessage("type your password")
+			_, _ = fmt.Scan(&password)
 
-				clientAuthorizer.Password <- password
+			clientAuthorizer.Password <- password
 
-			case client.TypeAuthorizationStateReady:
-				return
-			}
+		case client.ConstructorAuthorizationStateReady:
+			return
 		}
 	}
 }
@@ -296,13 +350,13 @@ func downloadFile(p *Plugin, remoteId string, originalFileName string) (string, 
 	core.LogInputPlugin(p.LogFields, "fetch", fmt.Sprintf("begin: %v -> %v", remoteId, originalFileName))
 
 	remoteFileReq := client.GetRemoteFileRequest{RemoteFileId: remoteId}
-	remoteFile, err := p.TdlibClient.GetRemoteFile(&remoteFileReq)
+	remoteFile, err := p.TdlibClient.GetRemoteFile(context.Background(), &remoteFileReq)
 	if err != nil {
 		return "", err
 	}
 
 	downloadFileReq := client.DownloadFileRequest{FileId: remoteFile.Id, Priority: 1}
-	downloadFile, err := p.TdlibClient.DownloadFile(&downloadFileReq)
+	downloadFile, err := p.TdlibClient.DownloadFile(context.Background(), &downloadFileReq)
 	if err != nil {
 		return "", err
 	}
@@ -317,7 +371,7 @@ func downloadFile(p *Plugin, remoteId string, originalFileName string) (string, 
 			if len(p.InputFileChannel) > 0 {
 				for id := range p.InputFileChannel {
 					if id == downloadFile.Id {
-						if f, err := p.TdlibClient.GetFile(&client.GetFileRequest{FileId: id}); err == nil {
+						if f, err := p.TdlibClient.GetFile(context.Background(), &client.GetFileRequest{FileId: id}); err == nil {
 							localFile = f.Local.Path
 							goto stopWaiting
 						} else {
@@ -328,7 +382,7 @@ func downloadFile(p *Plugin, remoteId string, originalFileName string) (string, 
 			}
 			time.Sleep(1 * time.Second)
 		}
-		p.TdlibClient.CancelDownloadFile(&client.CancelDownloadFileRequest{FileId: remoteFile.Id})
+		p.TdlibClient.CancelDownloadFile(context.Background(), &client.CancelDownloadFileRequest{FileId: remoteFile.Id})
 
 		return "", fmt.Errorf(ERROR_FETCH_TIMEOUT.Error(), remoteId)
 
@@ -425,49 +479,57 @@ func getChat(p *Plugin, chatSource string) core.Telegram {
 }
 
 func getClient(p *Plugin) (*client.Client, error) {
-	authorizer := client.ClientAuthorizer()
-	go authorizePlugin(p, (*clientAuthorizer)(authorizer))
+	authorizer := newClientAuthorizer()
+	go readUserInput(p, authorizer)
 
 	authorizer.TdlibParameters <- p.TdlibParams
 
-	verbosity := client.WithLogVerbosity(&client.SetLogVerbosityLevelRequest{
+	// TDLib log verbosity must be set before the client starts (synchronous request).
+	if _, err := client.SetLogVerbosityLevel(&client.SetLogVerbosityLevelRequest{
 		NewVerbosityLevel: int32(p.OptionLogLevel),
-	})
+	}); err != nil {
+		return nil, err
+	}
 
 	if p.OptionProxyEnable {
-		proxyRequest := client.AddProxyRequest{
-			Server: p.OptionProxyServer,
-			Port:   int32(p.OptionProxyPort),
-			Enable: p.OptionProxyEnable,
-		}
+		var proxyType client.ProxyType
 
 		switch p.OptionProxyType {
 		case "socks":
-			proxyRequest.Type = &client.ProxyTypeSocks5{
+			proxyType = &client.ProxyTypeSocks5{
 				Username: p.OptionProxyUsername,
 				Password: p.OptionProxyPassword,
 			}
 		default:
-			proxyRequest.Type = &client.ProxyTypeHttp{
+			proxyType = &client.ProxyTypeHttp{
 				Username: p.OptionProxyUsername,
 				Password: p.OptionProxyPassword,
 			}
 		}
 
+		proxyRequest := client.AddProxyRequest{
+			Proxy: &client.Proxy{
+				Server: p.OptionProxyServer,
+				Port:   int32(p.OptionProxyPort),
+				Type:   proxyType,
+			},
+			Enable: p.OptionProxyEnable,
+		}
+
 		proxy := client.WithProxy(&proxyRequest)
 
-		return client.NewClient(authorizer, verbosity, proxy)
+		return client.NewClient(authorizer, proxy, client.WithResultHandler(&pluginResultHandler{plugin: p}))
 
 	} else {
-		c, err := client.NewClient(authorizer, verbosity)
+		c, err := client.NewClient(authorizer, client.WithResultHandler(&pluginResultHandler{plugin: p}))
 
 		if err == nil {
-			if proxies, err := c.GetProxies(); err == nil {
+			if proxies, err := c.GetProxies(context.Background()); err == nil {
 				for _, v := range proxies.Proxies {
-					c.RemoveProxy(&client.RemoveProxyRequest{ProxyId: v.Id})
+					_, _ = c.RemoveProxy(context.Background(), &client.RemoveProxyRequest{ProxyId: v.Id})
 				}
 			}
-			c.DisableProxy()
+			_, _ = c.DisableProxy(context.Background())
 		}
 
 		return c, err
@@ -475,8 +537,8 @@ func getClient(p *Plugin) (*client.Client, error) {
 }
 
 func getPrivateChatId(p *Plugin, chatSource string) (int64, error) {
-	chatInfo, chatInfoErr := p.TdlibClient.CheckChatInviteLink(&client.CheckChatInviteLinkRequest{InviteLink: chatSource})
-	chat, err := p.TdlibClient.JoinChatByInviteLink(&client.JoinChatByInviteLinkRequest{InviteLink: chatSource})
+	chatInfo, chatInfoErr := p.TdlibClient.CheckChatInviteLink(context.Background(), &client.CheckChatInviteLinkRequest{InviteLink: chatSource})
+	chat, err := p.TdlibClient.JoinChatByInviteLink(context.Background(), &client.JoinChatByInviteLinkRequest{InviteLink: chatSource})
 
 	if err != nil && err.Error() == "400 USER_ALREADY_PARTICIPANT" && chatInfoErr == nil {
 		return chatInfo.ChatId, nil
@@ -490,7 +552,7 @@ func getPrivateChatId(p *Plugin, chatSource string) (int64, error) {
 }
 
 func getPublicChatId(p *Plugin, chatSource string) (int64, error) {
-	chat, err := p.TdlibClient.SearchPublicChat(&client.SearchPublicChatRequest{Username: chatSource})
+	chat, err := p.TdlibClient.SearchPublicChat(context.Background(), &client.SearchPublicChatRequest{Username: chatSource})
 	if err != nil {
 		return 0, fmt.Errorf(ERROR_CHAT_GET_ERROR.Error(), chatSource, err)
 	} else {
@@ -676,7 +738,7 @@ func inputAds(p *Plugin) {
 	for {
 		for chatId, chatData := range p.ChatByIdDataCache {
 			sponsoredMessages, err :=
-				p.TdlibClient.GetChatSponsoredMessages(&client.GetChatSponsoredMessagesRequest{ChatId: chatId})
+				p.TdlibClient.GetChatSponsoredMessages(context.Background(), &client.GetChatSponsoredMessagesRequest{ChatId: chatId})
 
 			if err == nil {
 				for _, sponsoredMessage := range sponsoredMessages.Messages {
@@ -764,8 +826,8 @@ func inputAds(p *Plugin) {
 
 func inputDatum(p *Plugin) {
 	for {
-		if len(p.InputDatumListener.Updates) > 0 {
-			update := <-p.InputDatumListener.Updates
+		if len(p.InputDatumUpdates) > 0 {
+			update := <-p.InputDatumUpdates
 
 			switch update.(type) {
 
@@ -795,7 +857,7 @@ func inputDatum(p *Plugin) {
 				switch v := update.(type) {
 				case *client.UpdateNewMessage:
 					message = v.Message
-					messageChat, err = p.TdlibClient.GetChat(&client.GetChatRequest{ChatId: message.ChatId})
+					messageChat, err = p.TdlibClient.GetChat(context.Background(), &client.GetChatRequest{ChatId: message.ChatId})
 					if err != nil {
 						continue
 					}
@@ -805,11 +867,11 @@ func inputDatum(p *Plugin) {
 					if !p.OptionMessageEdited {
 						continue
 					}
-					message, err = p.TdlibClient.GetMessage(&client.GetMessageRequest{ChatId: v.ChatId, MessageId: v.MessageId})
+					message, err = p.TdlibClient.GetMessage(context.Background(), &client.GetMessageRequest{ChatId: v.ChatId, MessageId: v.MessageId})
 					if err != nil {
 						continue
 					}
-					messageChat, err = p.TdlibClient.GetChat(&client.GetChatRequest{ChatId: v.ChatId})
+					messageChat, err = p.TdlibClient.GetChat(context.Background(), &client.GetChatRequest{ChatId: v.ChatId})
 					if err != nil {
 						continue
 					}
@@ -819,10 +881,10 @@ func inputDatum(p *Plugin) {
 
 				messageTime = time.Unix(int64(message.Date), 0).UTC()
 				messageTimestamp = message.Date
-				messageType = messageContent.MessageContentType()
+				messageType = messageContent.MessageContentConstructor()
 
 				// Get message url.
-				if v, err := p.TdlibClient.GetMessageLink(&client.GetMessageLinkRequest{
+				if v, err := p.TdlibClient.GetMessageLink(context.Background(), &client.GetMessageLinkRequest{
 					ChatId: messageChat.Id, MessageId: messageId}); err == nil {
 					messageURL = v.Link
 				}
@@ -841,7 +903,7 @@ func inputDatum(p *Plugin) {
 					core.LogInputPlugin(p.LogFields, "message",
 						fmt.Sprintf("received: %v, %v, (%v, %v, %v)",
 							messageId, messageType,
-							messageChat.Id, messageChat.Type.ChatTypeType(), messageChat.Title))
+							messageChat.Id, messageChat.Type.ChatTypeConstructor(), messageChat.Title))
 
 					var u, _ = uuid.NewRandom()
 
@@ -929,7 +991,7 @@ func inputDatum(p *Plugin) {
 						core.LogInputPlugin(p.LogFields, "message",
 							fmt.Sprintf("not supported: %v, %v, (%v, %v, %v)",
 								messageId, messageType,
-								messageChat.Id, messageChat.Type.ChatTypeType(), messageChat.Title))
+								messageChat.Id, messageChat.Type.ChatTypeConstructor(), messageChat.Title))
 					}
 
 					if validMessage {
@@ -938,17 +1000,17 @@ func inputDatum(p *Plugin) {
 						core.LogInputPlugin(p.LogFields, "message",
 							fmt.Sprintf("valid: %v, %v, (%v, %v, %v)",
 								messageId, messageType,
-								messageChat.Id, messageChat.Type.ChatTypeType(), messageChat.Title))
+								messageChat.Id, messageChat.Type.ChatTypeConstructor(), messageChat.Title))
 					} else {
 						core.LogInputPlugin(p.LogFields, "message",
 							fmt.Sprintf("not valid: %v, %v, (%v, %v, %v)",
 								messageId, messageType,
-								messageChat.Id, messageChat.Type.ChatTypeType(), messageChat.Title))
+								messageChat.Id, messageChat.Type.ChatTypeConstructor(), messageChat.Title))
 					}
 
 					// mark all seen messages for filtered chats:
 					if p.OptionMessageView {
-						_, _ = p.TdlibClient.ViewMessages(&client.ViewMessagesRequest{
+						_, _ = p.TdlibClient.ViewMessages(context.Background(), &client.ViewMessagesRequest{
 							ChatId:     messageChat.Id,
 							ForceRead:  true,
 							MessageIds: []int64{messageId},
@@ -958,13 +1020,13 @@ func inputDatum(p *Plugin) {
 						core.LogInputPlugin(p.LogFields, "message",
 							fmt.Sprintf("view: %v, %v, (%v, %v, %v)",
 								messageId, messageType,
-								messageChat.Id, messageChat.Type.ChatTypeType(), messageChat.Title))
+								messageChat.Id, messageChat.Type.ChatTypeConstructor(), messageChat.Title))
 					}
 
 				} else {
 					core.LogInputPlugin(p.LogFields, "chat",
 						fmt.Sprintf("filtered: %v, %v, %v",
-							messageChat.Id, messageChat.Type.ChatTypeType(), messageChat.Title))
+							messageChat.Id, messageChat.Type.ChatTypeConstructor(), messageChat.Title))
 				}
 			}
 		} else {
@@ -975,8 +1037,8 @@ func inputDatum(p *Plugin) {
 
 func inputFile(p *Plugin) {
 	for {
-		if len(p.InputFileListener.Updates) > 0 {
-			update := <-p.InputFileListener.Updates
+		if len(p.InputFileUpdates) > 0 {
+			update := <-p.InputFileUpdates
 
 			switch update.(type) {
 			case *client.UpdateFile:
@@ -992,7 +1054,7 @@ func inputFile(p *Plugin) {
 }
 
 func joinToChat(p *Plugin, chatId int64, chatSource string) error {
-	_, err := p.TdlibClient.JoinChat(&client.JoinChatRequest{ChatId: chatId})
+	_, err := p.TdlibClient.JoinChat(context.Background(), &client.JoinChatRequest{ChatId: chatId})
 	if err != nil {
 		return fmt.Errorf(ERROR_CHAT_JOIN_ERROR.Error(), chatId, chatSource, err)
 	}
@@ -1176,10 +1238,10 @@ func internalMarkdownFormat(p *Plugin, formattedText *client.FormattedText) stri
 func openChat(p *Plugin) {
 	for {
 		for chatName, chatId := range p.ChatBySourceIdCache {
-			chat, err := p.TdlibClient.GetChat(&client.GetChatRequest{ChatId: chatId})
+			chat, err := p.TdlibClient.GetChat(context.Background(), &client.GetChatRequest{ChatId: chatId})
 
 			if err == nil && chat.UnreadCount > 0 {
-				_, err := p.TdlibClient.OpenChat(&client.OpenChatRequest{ChatId: chatId})
+				_, err := p.TdlibClient.OpenChat(context.Background(), &client.OpenChatRequest{ChatId: chatId})
 
 				core.LogInputPlugin(p.LogFields, "open chat",
 					fmt.Sprintf("%v, %v, %v", chatName, chatId, err))
@@ -1187,7 +1249,7 @@ func openChat(p *Plugin) {
 				if err == nil {
 					time.Sleep(p.OptionOpenChatPeriod)
 
-					_, err := p.TdlibClient.CloseChat(&client.CloseChatRequest{ChatId: chatId})
+					_, err := p.TdlibClient.CloseChat(context.Background(), &client.CloseChatRequest{ChatId: chatId})
 					core.LogInputPlugin(p.LogFields, "close chat",
 						fmt.Sprintf("%v, %v, %v", chatName, chatId, err))
 				}
@@ -1198,10 +1260,54 @@ func openChat(p *Plugin) {
 	}
 }
 
+// pluginResultHandler implements client.ResultHandler. It is installed as a
+// client option in getClient and dispatches every incoming TDLib update to
+// the plugin channels consumed by the worker goroutines (inputDatum,
+// inputFile, outputMessage, saveChat, saveUser). The zelenin/go-tdlib client
+// has no per-consumer listeners: all updates arrive through one OnResult
+// callback, so fan-out happens here.
+type pluginResultHandler struct {
+	plugin *Plugin
+}
+
+func (h *pluginResultHandler) OnResult(result client.Type) {
+	switch result.(type) {
+	case *client.UpdateNewMessage,
+		*client.UpdateMessageContent,
+		*client.UpdateChatOnlineMemberCount,
+		*client.UpdateNewChat,
+		*client.UpdateUser:
+		// Consumed by inputDatum, saveChat and saveUser; non-blocking drops
+		// keep the receiver loop alive when a slow consumer overflows.
+		if len(h.plugin.InputDatumUpdates) < cap(h.plugin.InputDatumUpdates) {
+			select {
+			case h.plugin.InputDatumUpdates <- result:
+			default:
+			}
+		}
+
+	case *client.UpdateFile:
+		if len(h.plugin.InputFileUpdates) < cap(h.plugin.InputFileUpdates) {
+			select {
+			case h.plugin.InputFileUpdates <- result:
+			default:
+			}
+		}
+
+	case *client.UpdateMessageSendSucceeded, *client.UpdateMessageSendFailed:
+		if len(h.plugin.OutputMessageUpdates) < cap(h.plugin.OutputMessageUpdates) {
+			select {
+			case h.plugin.OutputMessageUpdates <- result:
+			default:
+			}
+		}
+	}
+}
+
 func outputMessage(p *Plugin) {
 	for {
-		if len(p.OutputMessageListener.Updates) > 0 {
-			update := <-p.OutputMessageListener.Updates
+		if len(p.OutputMessageUpdates) > 0 {
+			update := <-p.OutputMessageUpdates
 
 			switch v := update.(type) {
 			case *client.UpdateMessageSendFailed:
@@ -1224,12 +1330,10 @@ func outputMessage(p *Plugin) {
 }
 
 func saveChat(p *Plugin) {
-	listener := p.TdlibClient.GetListener(p.OptionPoolSize)
-
 	for {
-		if len(listener.Updates) > 0 {
+		if len(p.InputDatumUpdates) > 0 {
 			var chatId int64
-			update := <-listener.Updates
+			update := <-p.InputDatumUpdates
 
 			switch v := update.(type) {
 			case *client.UpdateNewChat:
@@ -1250,11 +1354,9 @@ func saveChat(p *Plugin) {
 }
 
 func saveUser(p *Plugin) {
-	listener := p.TdlibClient.GetListener(p.OptionPoolSize)
-
 	for {
-		if len(listener.Updates) > 0 {
-			update := <-listener.Updates
+		if len(p.InputDatumUpdates) > 0 {
+			update := <-p.InputDatumUpdates
 
 			switch v := update.(type) {
 			case *client.UpdateUser:
@@ -1354,9 +1456,8 @@ func sendFiles(p *Plugin, chatId int64, fileType string, fileCaption client.Form
 }
 
 func sendMessage(p *Plugin, chatId int64, content client.InputMessageContent) bool {
-	message, err := p.TdlibClient.SendMessage(&client.SendMessageRequest{
-		ChatId:          chatId,
-		MessageThreadId: 0,
+	message, err := p.TdlibClient.SendMessage(context.Background(), &client.SendMessageRequest{
+		ChatId: chatId,
 		Options: &client.MessageSendOptions{
 			DisableNotification: false,
 			FromBackground:      true,
@@ -1400,9 +1501,8 @@ func sendMessage(p *Plugin, chatId int64, content client.InputMessageContent) bo
 func sendMessageAlbum(p *Plugin, chatId int64, content []client.InputMessageContent) bool {
 	sendStatus := true
 
-	messages, err := p.TdlibClient.SendMessageAlbum(&client.SendMessageAlbumRequest{
-		ChatId:          chatId,
-		MessageThreadId: 0,
+	messages, err := p.TdlibClient.SendMessageAlbum(context.Background(), &client.SendMessageAlbumRequest{
+		ChatId: chatId,
 		Options: &client.MessageSendOptions{
 			DisableNotification: false,
 			FromBackground:      true,
@@ -1456,10 +1556,10 @@ func sendMessageAlbum(p *Plugin, chatId int64, content []client.InputMessageCont
 
 func showStatus(p *Plugin) {
 	for {
-		network, networkError := p.TdlibClient.GetNetworkStatistics(&client.GetNetworkStatisticsRequest{OnlyCurrent: true})
-		session, sessionError := p.TdlibClient.GetActiveSessions()
-		storage, storageError := p.TdlibClient.GetStorageStatisticsFast()
-		user, userError := p.TdlibClient.GetMe()
+		network, networkError := p.TdlibClient.GetNetworkStatistics(context.Background(), &client.GetNetworkStatisticsRequest{OnlyCurrent: true})
+		session, sessionError := p.TdlibClient.GetActiveSessions(context.Background())
+		storage, storageError := p.TdlibClient.GetStorageStatisticsFast(context.Background())
+		user, userError := p.TdlibClient.GetMe(context.Background())
 
 		if networkError != nil || sessionError != nil || storageError != nil || userError != nil {
 			core.LogInputPlugin(p.LogFields, "status",
@@ -1507,7 +1607,7 @@ func showStatus(p *Plugin) {
 							time.Unix(int64(s.LogInDate), 0),
 							user.Id, user.Usernames.ActiveUsernames[0],
 							networkReceived, networkSent,
-							len(p.InputDatumListener.Updates),
+							len(p.InputDatumUpdates),
 							p.OptionProxyEnable,
 							countChats(p), countUsers(p),
 						)
@@ -1558,7 +1658,7 @@ func sqlUpdateChat(p *Plugin, chatId int64, chatSource string) error {
 		return fmt.Errorf(ERROR_SQL_BEGIN_TRANSACTION.Error(), chatSource, err)
 	}
 
-	chat, err := p.TdlibClient.GetChat(&client.GetChatRequest{ChatId: chatId})
+	chat, err := p.TdlibClient.GetChat(context.Background(), &client.GetChatRequest{ChatId: chatId})
 	if err != nil {
 		return fmt.Errorf(ERROR_CHAT_GET_ERROR.Error(), chatSource, err)
 	}
@@ -1570,12 +1670,12 @@ func sqlUpdateChat(p *Plugin, chatId int64, chatSource string) error {
 	defer stmt.Close()
 
 	_, err = stmt.Exec(chat.Id,
-		chatSource, chat.Type.ChatTypeType(),
+		chatSource, chat.Type.ChatTypeConstructor(),
 		chat.Title, chat.ClientData, chat.HasProtectedContent,
 		chat.LastReadInboxMessageId, chat.LastReadOutboxMessageId,
 		0, chat.UnreadCount, currentTime, currentTime,
 
-		chat.Type.ChatTypeType(),
+		chat.Type.ChatTypeConstructor(),
 		chat.Title, chat.ClientData, chat.HasProtectedContent,
 		chat.LastReadInboxMessageId, chat.LastReadOutboxMessageId,
 		0, chat.UnreadCount, currentTime,
@@ -1610,7 +1710,7 @@ func sqlUpdateUser(p *Plugin, user *client.User) (bool, bool, int, error) {
 	} else {
 		firstSeen = oldUser.USERFIRSTSEEN
 
-		if userName != oldUser.USERNAME || user.Type.UserTypeType() != oldUser.USERTYPE ||
+		if userName != oldUser.USERNAME || user.Type.UserTypeConstructor() != oldUser.USERTYPE ||
 			user.LanguageCode != oldUser.USERLANG || user.FirstName != oldUser.USERFIRSTNAME ||
 			user.LastName != oldUser.USERLASTNAME || user.PhoneNumber != oldUser.USERPHONE {
 			isChanged = true
@@ -1622,22 +1722,22 @@ func sqlUpdateUser(p *Plugin, user *client.User) (bool, bool, int, error) {
 		if b, s := core.IsBool(oldUser.USERCONTACT); s && user.IsContact != b {
 			isChanged = true
 		}
-		if b, s := core.IsBool(oldUser.USERFAKE); s && user.IsFake != b {
+		if b, s := core.IsBool(oldUser.USERFAKE); s && user.VerificationStatus != nil && user.VerificationStatus.IsFake != b {
 			isChanged = true
 		}
 		if b, s := core.IsBool(oldUser.USERMUTUALCONTACT); s && user.IsMutualContact != b {
 			isChanged = true
 		}
-		if b, s := core.IsBool(oldUser.USERSCAM); s && user.IsScam != b {
+		if b, s := core.IsBool(oldUser.USERSCAM); s && user.VerificationStatus != nil && user.VerificationStatus.IsScam != b {
 			isChanged = true
 		}
 		if b, s := core.IsBool(oldUser.USERSUPPORT); s && user.IsSupport != b {
 			isChanged = true
 		}
-		if b, s := core.IsBool(oldUser.USERVERIFIED); s && user.IsVerified != b {
+		if b, s := core.IsBool(oldUser.USERVERIFIED); s && user.VerificationStatus != nil && user.VerificationStatus.IsVerified != b {
 			isChanged = true
 		}
-		if user.RestrictionReason != oldUser.USERRESTRICTION {
+		if user.RestrictionInfo != nil && user.RestrictionInfo.RestrictionReason != oldUser.USERRESTRICTION {
 			isChanged = true
 		}
 
@@ -1650,6 +1750,21 @@ func sqlUpdateUser(p *Plugin, user *client.User) (bool, bool, int, error) {
 	}
 
 	if isNew || isChanged {
+		var (
+			userFake        = false
+			userScam        = false
+			userVerified    = false
+			userRestriction string
+		)
+		if user.VerificationStatus != nil {
+			userFake = user.VerificationStatus.IsFake
+			userScam = user.VerificationStatus.IsScam
+			userVerified = user.VerificationStatus.IsVerified
+		}
+		if user.RestrictionInfo != nil {
+			userRestriction = user.RestrictionInfo.RestrictionReason
+		}
+
 		tx, err := p.UserDbClient.Begin()
 		if err != nil {
 			return isNew, isChanged, userVersion, fmt.Errorf(ERROR_SQL_BEGIN_TRANSACTION.Error(), userName, err)
@@ -1662,12 +1777,12 @@ func sqlUpdateUser(p *Plugin, user *client.User) (bool, bool, int, error) {
 		defer stmt.Close()
 
 		_, err = stmt.Exec(user.Id, userVersion, userName,
-			user.Type.UserTypeType(), user.LanguageCode,
+			user.Type.UserTypeConstructor(), user.LanguageCode,
 			user.FirstName, user.LastName, user.PhoneNumber,
-			user.Status.UserStatusType(), user.HaveAccess,
-			user.IsContact, user.IsFake, user.IsMutualContact,
-			user.IsScam, user.IsSupport, user.IsVerified,
-			user.RestrictionReason, firstSeen, lastSeen,
+			user.Status.UserStatusConstructor(), user.HaveAccess,
+			user.IsContact, userFake, user.IsMutualContact,
+			userScam, user.IsSupport, userVerified,
+			userRestriction, firstSeen, lastSeen,
 		)
 
 		if err != nil {
@@ -1682,7 +1797,7 @@ func sqlUpdateUser(p *Plugin, user *client.User) (bool, bool, int, error) {
 
 func translateText(p *Plugin, formattedText *client.FormattedText) *client.FormattedText {
 	if p.OptionMessageTranslateEnable {
-		t, err := p.TdlibClient.TranslateText(
+		t, err := p.TdlibClient.TranslateText(context.Background(),
 			&client.TranslateTextRequest{Text: formattedText, ToLanguageCode: p.OptionMessageTranslateCode})
 		if err == nil {
 			return t
@@ -1717,14 +1832,16 @@ type Plugin struct {
 	PluginDataDir string
 	PluginTempDir string
 
-	InputDatumChannel  chan *core.Datum
-	InputDatumListener *client.Listener
+	InputDatumChannel chan *core.Datum
 
-	InputFileChannel  chan int32
-	InputFileListener *client.Listener
+	InputFileChannel chan int32
 
-	OutputMessageChannel  chan *core.TelegramSendingStatus
-	OutputMessageListener *client.Listener
+	OutputMessageChannel chan *core.TelegramSendingStatus
+
+	// Updates delivered by the TDLib ResultHandler pump (see startUpdatesPump).
+	InputDatumUpdates    chan client.Type
+	InputFileUpdates     chan client.Type
+	OutputMessageUpdates chan client.Type
 
 	ChatDbClient *sql.DB
 	UserDbClient *sql.DB
@@ -3101,6 +3218,12 @@ func Init(pluginConfig *core.PluginConfig) (*Plugin, error) {
 		UseTestDc:           false,
 	}
 
+	// Updates fan-out channels must exist before the client starts:
+	// the result handler dispatches TDLib updates into them.
+	plugin.InputDatumUpdates = make(chan client.Type, plugin.OptionPoolSize)
+	plugin.InputFileUpdates = make(chan client.Type, plugin.OptionPoolSize)
+	plugin.OutputMessageUpdates = make(chan client.Type, plugin.OptionPoolSize)
+
 	// Create client.
 	tdlibClient, err := getClient(&plugin)
 	if err != nil {
@@ -3110,7 +3233,7 @@ func Init(pluginConfig *core.PluginConfig) (*Plugin, error) {
 	}
 
 	// Set client options.
-	_, err = tdlibClient.SetOption(
+	_, err = tdlibClient.SetOption(context.Background(),
 		&client.SetOptionRequest{
 			Name:  "ignore_file_names",
 			Value: &client.OptionValueBoolean{Value: plugin.OptionIgnoreFileName},
@@ -3120,7 +3243,7 @@ func Init(pluginConfig *core.PluginConfig) (*Plugin, error) {
 		return &Plugin{}, err
 	}
 
-	_, err = tdlibClient.SetOption(
+	_, err = tdlibClient.SetOption(context.Background(),
 		&client.SetOptionRequest{
 			Name:  "use_storage_optimizer",
 			Value: &client.OptionValueBoolean{Value: plugin.OptionStorageOptimize},
@@ -3201,11 +3324,9 @@ func Init(pluginConfig *core.PluginConfig) (*Plugin, error) {
 
 	if plugin.PluginType == "input" {
 		plugin.InputFileChannel = make(chan int32, plugin.OptionPoolSize)
-		plugin.InputFileListener = plugin.TdlibClient.GetListener(plugin.OptionPoolSize)
 		go inputFile(&plugin)
 
 		plugin.InputDatumChannel = make(chan *core.Datum, plugin.OptionPoolSize)
-		plugin.InputDatumListener = plugin.TdlibClient.GetListener(plugin.OptionPoolSize)
 		go inputDatum(&plugin)
 
 		if plugin.OptionAdsEnable {
@@ -3222,7 +3343,6 @@ func Init(pluginConfig *core.PluginConfig) (*Plugin, error) {
 
 	if plugin.PluginType == "output" {
 		plugin.OutputMessageChannel = make(chan *core.TelegramSendingStatus, plugin.OptionPoolSize)
-		plugin.OutputMessageListener = plugin.TdlibClient.GetListener(plugin.OptionPoolSize)
 		go outputMessage(&plugin)
 	}
 
