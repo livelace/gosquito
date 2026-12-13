@@ -180,6 +180,12 @@ var (
 	INFO_SEND_MESSAGE_SUCCESS       = "send message: %v"
 
 	MARKDOWN_ESCAPE_RUNE_MAP = make(map[rune]struct{})
+
+	// Pre-compiled regexes for markdownWrap (called per entity step) and
+	// chat id parsing: compiling inside loops allocates on every call.
+	MARKDOWN_SPACE_BEGIN = regexp.MustCompile(`^\s+`)
+	MARKDOWN_SPACE_END   = regexp.MustCompile(`\s+$`)
+	CHAT_ID_REGEXP       = regexp.MustCompile(`^[0-9]+$`)
 )
 
 type clientAuthorizer struct {
@@ -1009,8 +1015,8 @@ func markdownWipeNewline(text string) string {
 func markdownWrap(entity *client.TextEntity, entityText string) string {
 	s := ""
 
-	entitySpaceBegin := regexp.MustCompile(`^\s+`).FindString(entityText)
-	entitySpaceEnd := regexp.MustCompile(`\s+$`).FindString(entityText)
+	entitySpaceBegin := MARKDOWN_SPACE_BEGIN.FindString(entityText)
+	entitySpaceEnd := MARKDOWN_SPACE_END.FindString(entityText)
 
 	switch entity.Type.(type) {
 	case *client.TextEntityTypeBlockQuote:
@@ -3150,9 +3156,7 @@ func Init(pluginConfig *core.PluginConfig) (*Plugin, error) {
 
 		// Join only to unknown chats (api limits).
 		if chatData.CHATID == "" {
-			chatIdRegexp := regexp.MustCompile(`^[0-9]+$`)
-
-			if chatIdRegexp.Match([]byte(chatSource)) {
+			if CHAT_ID_REGEXP.Match([]byte(chatSource)) {
 				chatId, err = strconv.ParseInt(chatSource, 10, 64)
 			} else if strings.Contains(chatSource, "t.me/+") {
 				chatId, err = getPrivateChatId(&plugin, chatSource)

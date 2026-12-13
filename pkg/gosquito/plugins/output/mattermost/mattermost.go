@@ -49,6 +49,7 @@ func uploadFile(p *Plugin, channel string, file string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer f.Close()
 
 	buf := bytes.NewBuffer(nil)
 	_, err = io.Copy(buf, f)
@@ -62,8 +63,6 @@ func uploadFile(p *Plugin, channel string, file string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-
-	_ = f.Close()
 
 	return fileUploadResponse.FileInfos[0].Id, nil
 }
